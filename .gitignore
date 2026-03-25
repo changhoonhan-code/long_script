@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# 파이프라인 산출물 (자동 생성 — git 추적 불필요)
+datas/
+one_product/
+
+# 임시 파일 (TTS 프롬프트, 필터링 결과 등)
+tmp/
+
+# 환경
+.env
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls *)",
+      "Bash(cat *)",
+      "Bash(wc -l *)",
+      "Bash(cd *)",
+      "Bash(python *)"
+    ]
+  }
+}
