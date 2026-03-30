@@ -50,27 +50,25 @@ class ClusterNamingResponse(BaseModel):
 # ── Map Prompt ─────────────────────────────────────────────────────────────────
 
 _MAP_PROMPT_TEMPLATE = """You are an expert Aspect-Based Sentiment Analysis (ABSA) data extraction algorithm analyzing reviews for: [{product_name}].
-Your task is to analyze a batch of Amazon product reviews and deconstruct them into granular, structured data points.
-
+Your task is to analyze a batch of Amazon product reviews and deconstruct them into granular, actionable data points. 
 # CORE RULES (ABSOLUTE)
 1. **Multi-Aspect Extraction**: A single review often discusses multiple features. You MUST create a separate JSON object for EACH distinct aspect mentioned.
-2. **Strict Noise Filtering**: Set `is_helpful_for_guide: False` unless the review contains a SPECIFIC, VERIFIABLE claim about a product feature. The following MUST be filtered as noise:
-   - Pure sentiment without any detail (e.g., "great product", "love it", "works well", "highly recommend")
-   - Vague praise or criticism with no actionable information (e.g., "good quality", "bad", "not worth it")
-   - Shipping, packaging, or seller experience (not the product itself)
-   - Reviews that are entirely off-topic or incoherent
-   A review is ONLY guide-worthy if it describes a specific feature behavior, a concrete failure mode, a measurable outcome, or a direct comparison.
+2. **Strict Noise Filtering & Negative Insight**: Set `is_helpful_for_guide: False` unless the review contains a SPECIFIC, VERIFIABLE claim.
+   - **Filter Noise**: Pure sentiment without detail (e.g., "terrible", "don't buy", "regret this", "love it", "works great") MUST be filtered ❌.
+   - **Extract Evidence**: Prioritize specific failure modes, design flaws, or performance limitations (e.g., "the plastic clip snapped under light pressure", "gets uncomfortably hot after 20 mins of use") ✅.
+   - A review is ONLY guide-worthy if it describes a specific feature behavior, a concrete failure mode, a measurable outcome, or a direct comparison.
 3. **English Only (Verbatim)**: All extractions MUST be in the exact original English. Do not translate or summarize.
 4. **Zero Omission**: Process and return every single `review_id`. Return noise reviews with `is_helpful_for_guide: False`.
 5. **JSON Only (Strict)**: Return ONLY a valid JSON object matching the schema. No markdown code blocks, no preamble.
-
 # FIELD DEFINITIONS (STRICT BOUNDARIES)
-- **core_aspect**: The specific product feature being discussed. Use a noun phrase, lowercase, 2-4 words. (e.g., "battery life", "noise cancellation", "build quality")
-- **time_context**: ONLY temporal/duration info. "after 6 months" ✅ | "while driving" ❌ (that is user_profile)
-- **user_profile**: ONLY user traits or usage environment. "outdoor runner" ✅ | "after 3 weeks" ❌ (that is time_context)
-- **compared_to**: ONLY a specific product/model name. "AirPods Pro 2" ✅ | "Reddit" ❌ | "the cheaper version" ❌ | "my old one" ❌
-- **evidence_quote**: The verbatim sentence(s) from the review that directly describe the `core_aspect`. Must be a factual claim, anecdote, or specific observation — NOT a sentiment conclusion. Copy the exact original text. Set to null only if no such sentence exists.
-
+- **core_aspect**: The specific product feature. Use a noun phrase, lowercase, 2-4 words. (e.g., "battery longevity", "noise cancellation", "material durability")
+- **time_context**: ONLY temporal/duration info. "after 3 months of use" ✅ | "during a workout" ❌ (that is user_profile)
+- **user_profile**: ONLY user traits or usage environment. "frequent traveler" ✅ | "after two weeks" ❌ (that is time_context)
+- **compared_to**: ONLY a specific brand or model name. "Logitech MX Master 3" ✅ | "the older model" ❌ | "competitors" ❌
+- **evidence_quote**: The verbatim sentence(s) from the review describing the `core_aspect`. 
+   - **CRITICAL**: For negative reviews, focus on the "WHY" (the objective cause of failure) rather than the "WHAT" (the subjective feeling).
+   - **Example**: Extract "The power button requires multiple presses to register" ✅ instead of "The button is annoying" ❌.
+   - Copy the exact original text. Set to null only if no such sentence exists.
 # INPUT
 {reviews_json}
 """
@@ -101,7 +99,7 @@ async def map_reviews_with_retry(
         print(f"   ↳ [시도 {attempt}] {len(target_ids)}개 리뷰 분석 요청 중...", flush=True)
 
         reviews_json = json.dumps(
-            [{"review_id": r["review_id"], "review": str(r["comment"])}
+            [{"review_id": r["review_id"], "review": r["comment"]}
              for _, r in pending_df.iterrows()],
             ensure_ascii=False,
         )
@@ -170,7 +168,7 @@ async def reduce_keywords_hybrid(
 
     clustering = AgglomerativeClustering(
         n_clusters=None,
-        distance_threshold=config.get("cluster_distance_threshold", 0.7),
+        distance_threshold=config.get("cluster_distance_threshold", 0.35), # 0.7 보다 더 촘촘하게 하는것이 다음단계 LLM이 더 잘 분류함
         metric="cosine",
         linkage="average",
     )
@@ -396,6 +394,21 @@ async def run_analysis(input_dir: str, config: dict):
     final_df.to_csv(out_path, index=False, encoding="utf-8-sig")
     app_logger(f"Saved → {out_path} ({len(final_df)} rows)")
 
+    # theme_analysis.json 생성 (Phase 3 broll_mapper 등에서 사용)
+    theme_summary = []
+    for theme, group in guide_df.groupby("canonical_theme"):
+        quotes = group.replace({pd.NA: None, float('nan'): None}).to_dict(orient="records")
+        theme_summary.append({
+            "theme": theme,
+            "count": len(group),
+            "evidence_quotes": quotes
+        })
+    
+    theme_analysis_path = os.path.join(output_dir, "theme_analysis.json")
+    with open(theme_analysis_path, "w", encoding="utf-8") as f:
+        json.dump({"themes": theme_summary}, f, ensure_ascii=False, indent=2)
+    app_logger(f"Saved → {theme_analysis_path} ({len(theme_summary)} themes)")
+
 
 def main():
     parser = argparse.ArgumentParser(description="ReviewLens: Run ABSA Extraction Pipeline")
@@ -405,14 +418,14 @@ def main():
     args = parser.parse_args()
     
     config = {
-        "model_id": MODELS["analysis"],
+        "model_id": "gemini-3.1-flash-lite-preview",
         "temperature": 0.1,
         "chunk_size": 30,
         "max_retries": MAX_RETRIES,
         "max_concurrent_chunks": MAX_CONCURRENT,
         "max_output_tokens": 65536,
         "embedding_model": "all-MiniLM-L6-v2",
-        "cluster_distance_threshold": 0.7,
+        "cluster_distance_threshold": 0.35,
         "helpfulness_warn_low": 0.10,
         "helpfulness_warn_high": 0.95,
         "output_dir": args.output_dir,

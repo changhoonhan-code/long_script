@@ -69,6 +69,7 @@ long_script/
 │   ├── absa.py                     # 리뷰 감정 분석 (ABSA)
 │   ├── media_indexer.py            # 미디어 에셋 비전 분석 + 인덱싱
 │   ├── data_bridge.py              # JSON 통합 + 요약 생성
+│   ├── filter_summary.py           # summary.json Agent별 필터링 (토큰 비용 최적화)
 │   ├── filter_data.py              # 특정 테마 리뷰 필터링 (보조 도구)
 │   ├── check_quotes.py             # summary.json 인용구 품질 진단
 │   ├── tts_synthesize.py           # Gemini TTS 나레이션 생성
@@ -76,29 +77,36 @@ long_script/
 │   ├── broll_mapper.py             # B-roll 에셋 자동 매핑
 │   ├── gen_media.py                # AI 이미지/영상 생성 (Imagen/Veo)
 │   ├── run_full_pipeline.py        # Phase 2~3-1 자동 실행 (subprocess + manifest 빌드)
-│   └── runner_phase2_tts.py        # Phase 2 자동 실행 (직접 import 방식)
+│   ├── runner_phase2_tts.py        # Phase 2 자동 실행 (직접 import 방식)
+│   └── audio_evaluator.py          # [Phase 2] TTS 오디오 품질 평가 (tag misfire, 음질 검사)
 │
 ├── tmp/                            # 임시 파일 (TTS 프롬프트, 필터링 결과 등)
+│   ├── tts_system.txt              # TTS 공통 시스템 프롬프트 (Step 0에서 생성)
+│   ├── tts_prompt_*.txt            # 블록별 TTS 프롬프트 (Step 1에서 생성)
+│   └── flat_text_flags.json        # [Phase 2 피드백] 나레이션 음성 최적화 불가 플래그
+│
 ├── .gitignore                      # Git 제외 규칙
 ├── requirements.txt                # Python 의존성
 │
-└── .agent/                         # AI 에이전트 설정
+└── .claude/                        # AI 에이전트 설정
     ├── skills/                     # 에이전트 역할별 스킬 문서
-    │   ├── reviewlens_global/      # 전체 프로젝트 철학 및 브랜드 원칙
-    │   ├── reviewlens_architect_agent/ # Architect Agent (구조 설계)
-    │   ├── reviewlens_writer_agent/    # Writer Agent (대본 작성)
-    │   ├── reviewlens_data_validator/  # Data Validator (팩트 체크)
-    │   ├── reviewlens_tone_editor/     # Tone Editor (톤앤매너, 유머 조율)
-    │   ├── reviewlens_visual_producer/ # Visual Producer (비주얼 검증)
-    │   ├── reviewlens_narration_agent/ # Narration Agent (TTS 프롬프트 작성)
-    │   └── reviewlens_broll_agent/     # B-roll 매핑 에이전트 규칙
-    └── commands/                  # 슬래시 커맨드 실행 절차
-        ├── generate_review_video.md    # 전체 파이프라인 자동화
-        ├── phase0_data.md              # Phase 0
-        ├── phase1_write.md             # Phase 1-A (설계 및 작성)
-        ├── phase1_review.md            # Phase 1-B (검토 및 파일 저장)
-        ├── phase2_narration.md         # Phase 2
-        └── phase3_broll.md             # Phase 3
+    │   ├── reviewlens_architect_agent/  # Architect Agent (구조 설계)
+    │   ├── reviewlens_writer_agent/     # Writer Agent (대본 작성)
+    │   ├── reviewlens_data_validator/   # Data Validator (팩트 체크)
+    │   ├── reviewlens_tone_editor/      # Tone Editor (톤앤매너, 유머 조율)
+    │   ├── reviewlens_visual_producer/  # Visual Producer (비주얼 기획 확장)
+    │   ├── reviewlens_final_assembler/  # Final Assembler (크로스 일관성 검수)
+    │   ├── reviewlens_head_writer/      # Head Writer (홀리스틱 스크립트 폴리시)
+    │   ├── reviewlens_narration_agent/  # Narration Agent (TTS 프롬프트 작성)
+    │   ├── reviewlens_broll_agent/      # B-roll Agent (B-roll 매핑 및 생성)
+    │   └── reviewlens_data_bridge/      # Data Bridge (summary.json Agent별 필터링)
+    └── commands/                   # 슬래시 커맨드 실행 절차
+        ├── generate_review_video.md     # 전체 파이프라인 자동화
+        ├── phase0_data.md               # Phase 0
+        ├── phase1_write.md              # Phase 1-A (설계 및 작성)
+        ├── phase1_review.md             # Phase 1-B (검토 및 파일 저장)
+        ├── phase2_narration.md          # Phase 2
+        └── phase3_broll.md              # Phase 3
 ```
 
 ---
@@ -145,6 +153,7 @@ python tools/absa.py --input-dir one_product/ --output-dir datas/
 ```
 
 - CSV 리뷰 데이터를 읽어 테마별(배터리, 내구성 등) 긍정/부정 감정을 분류, 집계한다.
+- **특징**: 추출된 **모든(raw)** 인용구를 `theme_analysis.json`에 담는다.
 - 출력: `datas/theme_analysis.json`, `datas/buying_guide_extracted.csv`
 
 ```bash
@@ -162,7 +171,10 @@ python tools/data_bridge.py --input-dir one_product/ --output-dir datas/
 ```
 
 - ABSA 결과, 미디어 인덱스, 제품 메타데이터를 종합하여 계층적 요약 JSON을 생성한다.
-- 출력: `datas/mapped_data.json`, `datas/summary.json`
+- **핵심 역할**: LLM을 사용하여 수많은 인용구 중 **테마당 2-5개를 Sequential Greedy 방식으로 선정**하고, 테마별 `root_cause`, `purchase_guidance` 등의 필드를 생성한다.
+  - **Sequential Greedy 선택법**: ① anchor (helpful 최고) → ② contrast (반대 sentiment + vivid) → ③ hook (유머, optional) → ④-⑤ supplementary (추가 맥락, optional). 각 quote에 `selection_reason` 태그가 부여되어 Writer 에이전트가 용도별 배치에 활용한다.
+- **참고**: LLM 지시서(Prompt)는 스크립트 내부에 직접 임베딩되어 관리된다.
+- 출력: `datas/mapped_data.json`, `datas/summary.json`, `datas/theme_analysis.json`
 
 #### Showrunner 실행 규칙
 
@@ -186,14 +198,72 @@ python tools/filter_data.py --input datas/buying_guide_extracted.csv \
 
 #### Phase 1-A: Architect & Writer 초안 생성 (`/phase1_write`)
 
-1. **Architect Agent**: `reviewlens_architect_agent/SKILL.md` 규칙에 따라 영상 구조(씬 배치, 테마 선택/병합/제외, 길이 가이드) 설계 → `datas/scene_outline.json` 저장.
-2. **Writer Agent**: `reviewlens_writer_agent/SKILL.md` 규칙에 따라 Architect의 구조를 **변경하지 않고** 나레이션, visual_blueprint, evidence_quotes를 채워 대본 초안 작성 → `datas/draft_script.json` 저장.
+**Step 0 — 필터링된 데이터 준비**
 
-#### Phase 1-B: Multi-Agent Review (`/phase1_review`)
+토큰 비용 최적화를 위해 `summary.json`을 각 Agent가 실제 필요한 필드만 포함하도록 필터링한다.
+
+```bash
+python tools/filter_summary.py --profile architect
+python tools/filter_summary.py --profile writer
+```
+
+- **architect**: 구조 결정 필드만 (3.2K, 93% 절감)
+- **writer**: 나레이션 필드만, 미디어 필드 제거 (28K, 36% 절감)
+
+**Step 1 — Architect Agent** → `datas/scene_outline.json`
+
+`summary_architect.json` (필터링된 데이터)에서 구조 결정에 필요한 필드를 읽는다. 콘텐츠 필드(`evidence_quotes`, `root_cause` 등)는 포함되지 않는다.
+
+의사결정 흐름:
+
+1. **테마 선별**
+   - `mention_count >= 30` → 반드시 포함
+   - `is_trending: true` → mention_count 무관 강제 포함
+   - 나머지 → `excluded_themes[]`에 사유와 함께 제외
+
+2. **테마 병합**
+   - mention_count 2배 이내 + 관련 주제 → 단일 씬으로 병합
+   - 같은 물리적 하위시스템 → mention_count 차이 무관 병합 (3-way 허용)
+   - `merge_reason`에 병합 사유 + 블록 배분 근거 필수 기록
+   - 블록 수는 Architect 재량 (contested 서브테마 최소 2블록, 총 24블록 상한 준수)
+
+3. **씬 순서 결정 (Narrative Arc)**
+   - Contested 테마 (긍정 비율 ≥ 30%) → 앞쪽 배치 (긍정 블록으로 시작)
+   - 순수 부정 테마 → 심각도 오름차순 (2-tier: 부정 비율 1차, mention_count 2차)
+   - 가장 심각한 부정 패턴 → 마지막 (Verdict 직전 클라이맥스)
+   - Trending 테마 → 자기 감성 tier 내에서 앞으로 당김 (클라이맥스 슬롯 불가침)
+
+4. **런타임 가드** — 총 블록 16~18 목표 (22 hard limit), 테마 씬 4~6 목표 (7 max)
+
+5. **Teaser → Payoff** — Hook에서 던진 떡밥은 3씬 이내에 해소
+
+**Step 2 — Writer Agent** → `datas/draft_script.json`
+
+`summary_writer.json` (필터링된 데이터)를 사용하여 Architect의 구조를 **변경하지 않고** narration, visual_blueprint(내러티브 스케치), evidence_quotes를 채워 대본 초안을 작성한다. `bgm_mood`는 Writer가 작성하지 않으며, Phase 1-B에서 Tone Editor가 배정한다.
+
+#### Phase 1-B: Multi-Agent Review + Head Writer Polish (`/phase1_review`)
+
+**Step 0 — 필터링된 데이터 준비**
+
+각 검토 에이전트가 필요한 필드만 포함하는 필터링된 데이터를 생성한다.
+
+```bash
+python tools/filter_summary.py --profile data_validator
+python tools/filter_summary.py --profile tone_editor
+python tools/filter_summary.py --profile visual_producer
+python tools/filter_summary.py --profile final_assembler
+```
+
+- **data_validator**: 수치 검증 필드만 (18K, 59% 절감)
+- **tone_editor**: 톤/유머 필드만 (9.4K, 79% 절감)
+- **visual_producer**: has_media 플래그만 (4.4K, 90% 절감)
+- **final_assembler**: 교차 검증 필드만 (10.6K, 76% 절감)
 
 > **반드시 `/phase1_write`와 다른 새 세션에서 실행한다.** 초안을 쓴 컨텍스트 없이 검증해야 확증 편향이 차단된다.
 
-4명의 특수 목적 에이전트가 릴레이로 초안을 점검한다. 각 에이전트는 **자기 소유 필드만 수정**한다:
+#### 5개 에이전트의 순차 릴레이
+
+5명의 특수 목적 에이전트가 릴레이로 초안을 점검하고 마지막에 창작 퇴고를 수행한다. 각 에이전트는 자기 소유 필드만 수정한다:
 
 | 순서 | 에이전트 | 소유 필드 | 수정 불가 필드 |
 |------|---------|----------|-------------|
@@ -201,8 +271,20 @@ python tools/filter_data.py --input datas/buying_guide_extracted.csv \
 | 2 | **Tone Editor** | narration 톤/문구, is_humorous, bgm_mood | visual, evidence_quotes, 수치 |
 | 3 | **Visual Producer** | visual_blueprint, visual_complexity | narration, evidence, bgm |
 | 4 | **Final Assembler** | 교차 정합성 확인 후 전체 병합 | — |
+| 5 | **Head Writer** | narration 창작 퇴고 (음성 일관성, 킬러 라인, 에코) | 숫자, evidence_quotes, visual, bgm, 씬 순서 |
 
-- **출력**: `datas/script_output.json` (critique_log 포함)
+#### Head Writer 호리스틱 폴리시 (최종 창작 단계)
+
+`.agent/skills/reviewlens_head_writer/SKILL.md` 참조. 전체 스크립트를 연속 12분 영상으로 읽고:
+
+1. **Voice Consistency Scan**: 페르소나("The Warm Skeptic") 일관성, 캐치프레이즈 중복 검사
+2. **Dead Weight Elimination**: 불필요한 문장 삭제, 페이싱 프로필 내 유지
+3. **Killer Line Audit**: 기억할 명대사 3-4개 보증, 분산 배치
+4. **Cross-Script Echo Engineering**: Hook ↔ Verdict 에코, 테마 메타포 재등장
+5. **Cognitive Journey Validation**: Forward reference, "So what?" 검사
+6. **Word Count Re-Verification**: 모든 수정 후 pacing_profile 재확인
+
+- **출력**: `datas/script_output.json` (최종 확정본)
 
 ---
 
@@ -356,6 +438,7 @@ python tools/gen_media.py \
 | `absa.py` | 0 | 리뷰 Aspect-Based Sentiment Analysis. 테마별 긍/부정 비율 집계 |
 | `media_indexer.py` | 0 | 영상/사진 파일을 Gemini Vision으로 분석, B-roll 매핑용 인덱스 생성 |
 | `data_bridge.py` | 0 | 여러 분석 결과를 단일 구조화 JSON으로 통합 |
+| `filter_summary.py` | 1~3 (필터링) | summary.json을 Agent별로 필터링 (36~93% 토큰 절감) |
 | `filter_data.py` | 0 (보조) | 특정 테마의 리뷰만 필터링하여 CSV로 출력 |
 | `check_quotes.py` | 0 (보조) | summary.json 인용구 품질 진단 리포트 |
 | `config.py` | — | 공유 설정: 모델 ID, 경로 상수, TTS/동시성 파라미터 |
@@ -445,22 +528,118 @@ python tools/gen_media.py \
 | **팔레트** | Green(긍정) / Red(부정) / Blue(정보) / Gray(중립) |
 | **증거 시스템** | Data(40%) + 텍스트 인용(30%) + 사진 증거(25%) + 브리지(5%) |
 | **레퍼런스 DNA** | Vox (나레이션-비주얼 싱크) / Wendover (데이터 라벨링) / Kurzgesagt (점진적 빌드업) |
-| **씬 예산** | 총 블록 20-22 (max 24), 테마 씬 5-7 (max 8), ~30초/블록 기준 10-12분 |
+| **씬 예산** | 총 블록 16-18 (max 22), 테마 씬 4-6 (max 7), ~35초/블록 기준 9-11분 |
 
 ---
 
 ## .agent/skills/ 에이전트 스킬 요약
 
+### 입력 데이터 필터링 (Token 최적화)
+
+각 에이전트는 필터링된 `summary.json` 버전을 입력받아 필요한 필드만 context에 포함된다:
+
+| Agent | 입력 파일 | 기본 크기 | 필터링 후 | 절감 |
+|-------|----------|---------|---------|------|
+| Architect | `summary_architect.json` | 43.8K | 3.2K | 93% |
+| Writer | `summary_writer.json` | 43.8K | 28K | 36% |
+| Data Validator | `summary_data_validator.json` | 43.8K | 18K | 59% |
+| Tone Editor | `summary_tone_editor.json` | 43.8K | 9.4K | 79% |
+| Visual Producer | `summary_visual_producer.json` | 43.8K | 4.4K | 90% |
+| B-roll Agent | `summary_broll.json` | 43.8K | 15.6K | 64% |
+| Final Assembler | `summary_final_assembler.json` | 43.8K | 10.6K | 76% |
+
+필터링은 각 Phase 커맨드의 Step 0에서 자동 수행된다. 원본 `summary.json`은 유지되며, 필터링된 파일은 `datas/summary_{profile}.json` 패턴으로 생성된다.
+
+### 에이전트별 역할
+
 | 스킬 폴더 | 역할 | 소유 필드 |
 |----------|------|----------|
 | `reviewlens_global/` | 전체 프로젝트 목적, 브랜드 원칙, 절대 규칙 (모든 에이전트 필독) | — |
 | `reviewlens_architect_agent/` | 씬 구조 설계, 테마 선택/병합/제외, 길이 제한 | 씬 구조, 블록 수, 테마 할당 |
-| `reviewlens_writer_agent/` | 대본 JSON 작성, Anti-repetition, 소수 데이터 방어 | narration, visual_blueprint, evidence_quotes, bgm_mood |
+| `reviewlens_writer_agent/` | 대본 JSON 작성, Anti-repetition, 소수 데이터 방어 | narration, visual_blueprint, evidence_quotes |
 | `reviewlens_data_validator/` | 숫자 무결성, 증거 인용구 확인, 스몰 샘플 왜곡 방지 | narration 내 수치, evidence_quotes 메타 |
 | `reviewlens_tone_editor/` | 영상 페이스, BGM 톤 대비, 금지어 배제, 유머 쿼터제 | narration 톤/문구, is_humorous, bgm_mood |
 | `reviewlens_visual_producer/` | visual_blueprint 톤 제어, Remotion 호환성 태깅 | visual_blueprint, visual_complexity |
-| `reviewlens_narration_agent/` | 5요소 TTS 프롬프트, 감정 튜닝, Director's Notes 작성 | TTS 프롬프트 |
+| `reviewlens_head_writer/` | **[NEW]** 홀리스틱 창작 퇴고, 음성 일관성, 킬러 라인, 크로스 스크립트 에코 | narration (창작 퇴고만) |
+| `reviewlens_narration_agent/` | 5요소 TTS 프롬프트, 감정 튜닝, Director's Notes 작성, 평면 텍스트 플래깅 | TTS 프롬프트 |
 | `reviewlens_broll_agent/` | B-roll 우선순위 매핑, AI 생성 모델 정책, 사진 몽타주 규칙 | broll_asset |
+
+---
+
+---
+
+## Script Quality Elevation (2026-03-29 업데이트)
+
+Phase 1 파이프라인이 **음성 품질 최적화 + 의도적 리듬 변주 + 창작 퇴고** 기능을 추가했습니다.
+
+### 주요 개선 사항
+
+#### 1. Head Writer 홀리스틱 패스 (새 에이전트)
+- Final Assembler 이후 전체 스크립트를 연속 12분 영상으로 읽음
+- Voice consistency, dead weight elimination, killer lines, cross-script echoes 확인
+- 전문 방송 수준의 창작 품질 보증
+
+#### 2. Pacing Profile 시스템 (CLAUDE.md §7)
+
+```text
+breathe:   40-55 words (20-25초)  — Hook Cold Open, 감정 홀드 순간
+standard:  65-80 words (30초)     — 대부분 테마 블록, 제품 소개
+dense:     75-85 words (35초)     — 데이터 고밀도 순간, 다중 통계
+```
+- Architect가 각 블록에 `pacing_profile` 지정
+- Writer/Tone Editor/Data Validator가 프로필별 word count 가드 준수
+- 의도적 리듬 변주로 시청자 참여도 증진
+
+#### 3. Speech-Delivery Optimization (Writer SKILL 추가)
+
+Writer 단계부터 TTS 음성 친화성 확보:
+- 숫자 발음 선택 (scientific notation 금지)
+- 자음 클러스터 회피 (s/sh/ch 연쇄 방지)
+- Breath-point 아키텍처 (25단어 이상 쉼표 없음 금지)
+- Evocative vs neutral (방향만으로 살릴 수 없는 평면 텍스트 배제)
+
+#### 4. Narration Agent 피드백 경로 (Phase 2 연계)
+
+- Phase 2에서 발견된 "평면 텍스트" 블록을 `tmp/flat_text_flags.json`으로 기록
+- `major` 플래그: 나레이션 수동 재작성 + 재합성 루프
+- `minor` 플래그: TTS 방향으로 보상 가능
+
+#### 5. Final Assembler Distance Re-verification (CHECK 5 확장)
+
+- Tone Editor의 씬 순서 재배치가 teaser→payoff 거리(3씬 한계)를 초과하지 않는지 재검증
+- 구조적 긴장 유지 보증
+
+#### 6. Narration Agent 대명사 수정
+
+- CLAUDE.md §2 "Corporate/Team Pronouns" 규칙 준수
+- "We analyzed" → "I analyzed", "our dataset" → "the dataset"
+- 페르소나("The Warm Skeptic") 1인칭 일관성
+
+### 에이전트 아키텍처 (업데이트된 릴레이)
+
+```text
+Phase 1-A                      Phase 1-B (5개 에이전트 순차)                Phase 2
+┌─────────────────────────┐    ┌──────────────────────────────────────┐    ┌────────────────┐
+│ Architect + Writer       │───→│ 1. Data Validator                    │───→│ Narration Agt. │
+│ (구조 + 초안)           │    │ 2. Tone Editor                       │    │ (TTS 프롬프트) │
+│                         │    │ 3. Visual Producer                   │    │ + 음성 검증    │
+└─────────────────────────┘    │ 4. Final Assembler                   │    └────────────────┘
+                               │ 5. Head Writer (NEW)                 │
+                               └──────────────────────────────────────┘
+```
+
+### 핵심 파일 변경
+
+| 파일 | 변경 사항 |
+|------|---------|
+| `CLAUDE.md` | §7 Pacing Profiles 추가, Agent Architecture 테이블에 Head Writer 행 |
+| `.agent/skills/reviewlens_head_writer/` | **새 SKILL.md** (6개 CHECK) |
+| `.agent/skills/reviewlens_writer_agent/` | Speech-Delivery Optimization 섹션 + pacing_profile 필드 |
+| `.agent/skills/reviewlens_architect_agent/` | block_pacing 필드 + JSON 예시 업데이트 |
+| `.agent/skills/reviewlens_narration_agent/` | Flat Text Flagging 섹션, We/Our→I 수정 |
+| `.agent/skills/reviewlens_final_assembler/` | CHECK 5 distance re-verification 추가 |
+| `.agent/commands/phase1_review.md` | Step 5 (Head Writer) 추가, 완료 기준 업데이트 |
+| `.agent/commands/phase2_narration.md` | Step 3.7 flat_text_flags 검사 추가 |
 
 ---
 

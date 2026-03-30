@@ -5,16 +5,30 @@ Migrated from pipeline/skills/data_bridge.py.
 import argparse
 import glob
 import json
+import logging
 import math
 import os
-import sys
-from typing import Any, Dict, List, Optional, Tuple
-
-import pandas as pd
 import shutil
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+import pandas as pd
 from google import genai
+from config import MODELS, PROJ_ROOT
+from filter_summary import filter_summary as apply_filter, PROFILES as FILTER_PROFILES
 
-from config import MODELS
+# 로깅 설정
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+logger = logging.getLogger(__name__)
+ 
+# 트렌딩 테마 판별 기준
+TRENDING_RATIO_THRESHOLD = 2.0
+MIN_RECENT_MENTIONS = 3
 
 
 # ── Media Index ────────────────────────────────────────────────────────────────
@@ -25,75 +39,89 @@ def build_media_index(
     input_dir: str = "one_product",
     output_dir: str = "datas"
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Build review_id → [media_info] lookup from _meta.json sidecar files.
-    Copies matched media files to output_dir/media/.
+    """_meta.json 사이드카 파일을 읽어 review_id → [media_info] 매핑을 구축.
+    이 과정에서 매칭된 미디어 파일을 output_dir/media/로 복사함.
     """
     media_index: Dict[str, List[Dict]] = {}
     
-    # Ensure destination media directory exists
-    dest_media_dir = os.path.join(output_dir, "media")
-    os.makedirs(dest_media_dir, exist_ok=True)
+    input_path = Path(input_dir)
+    output_path = Path(output_dir)
+    dest_media_dir = output_path / "media"
+    dest_media_dir.mkdir(parents=True, exist_ok=True)
 
-    for path in glob.glob(movies_meta_glob):
+    # 비디오 메타데이터 처리
+    for path_str in glob.glob(movies_meta_glob):
+        path = Path(path_str)
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with path.open("r", encoding="utf-8") as f:
                 m = json.load(f)
             if isinstance(m, list):
                 m = m[0] if m else {}
+            
             rid = m.get("review_id")
             if rid:
                 filename = str(m.get("video_filename", ""))
-                src_path = os.path.join(input_dir, "movies", filename)
-                dest_path = os.path.join(dest_media_dir, filename)
+                src_path = input_path / "movies" / filename
+                dest_path = dest_media_dir / filename
                 
-                # Copy file if it exists
-                if os.path.exists(src_path):
+                if src_path.exists():
                     shutil.copy2(src_path, dest_path)
                     
-                media_index.setdefault(rid, []).append({
-                    "path": os.path.join(output_dir, "media", filename).replace("\\", "/"),
-                    "desc": m.get("broll_description", m.get("visual_evidence", "")),
-                })
+                    media_index.setdefault(rid, []).append({
+                        "path": f"{output_dir}/media/{filename}",
+                        "broll_description": m.get("broll_description", ""),
+                        "visual_evidence": m.get("visual_evidence", ""),
+                        "shot_type": m.get("shot_type", ""),
+                        "is_funny": m.get("is_funny", False),
+                        "text_in_image": m.get("text_in_image", ""),
+                    })
         except Exception as e:
-            print(f"Error loading {path}: {e}")
+            logger.error(f"Error loading {path}: {e}")
 
-    for path in glob.glob(photos_meta_glob):
+    # 사진 메타데이터 처리
+    for path_str in glob.glob(photos_meta_glob):
+        path = Path(path_str)
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with path.open("r", encoding="utf-8") as f:
                 m = json.load(f)
             if isinstance(m, list):
                 m = m[0] if m else {}
+            
             rid = m.get("review_id")
             if rid:
                 filename = str(m.get("image_filename", ""))
-                src_path = os.path.join(input_dir, "photos", filename)
-                dest_path = os.path.join(dest_media_dir, filename)
+                src_path = input_path / "photos" / filename
+                dest_path = dest_media_dir / filename
                 
-                # Copy file if it exists
-                if os.path.exists(src_path):
+                if src_path.exists():
                     shutil.copy2(src_path, dest_path)
                     
-                media_index.setdefault(rid, []).append({
-                    "path": os.path.join(output_dir, "media", filename).replace("\\", "/"),
-                    "desc": m.get("text_in_image", m.get("visual_evidence", "")),
-                })
+                    media_index.setdefault(rid, []).append({
+                        "path": f"{output_dir}/media/{filename}",
+                        "broll_description": m.get("broll_description", ""),
+                        "visual_evidence": m.get("visual_evidence", ""),
+                        "shot_type": m.get("shot_type", ""),
+                        "is_funny": m.get("is_funny", False),
+                        "text_in_image": m.get("text_in_image", ""),
+                    })
         except Exception as e:
-            print(f"Error loading {path}: {e}")
+            logger.error(f"Error loading {path}: {e}")
 
     return media_index
 
 
 def build_review_lookup(original_csv_path: str) -> Tuple[Dict[str, Optional[str]], Dict[str, Optional[int]], Dict[str, int]]:
-    """Build review_id → date, rating, helpful_count lookup tables from original CSV."""
+    """원본 CSV에서 review_id → 날짜, 평점, 도움주기(helpful) 횟수 조회 테이블을 구축."""
     date_map: Dict[str, Optional[str]] = {}
     rating_map: Dict[str, Optional[int]] = {}
-    helpful_map: Dict[str, int] = {}  # review_id → raw helpful count
+    helpful_map: Dict[str, int] = {}
 
-    if not os.path.exists(original_csv_path):
-        print(f"Warning: Original reviews CSV not found at {original_csv_path}. Dates/ratings will be null.")
+    csv_path = Path(original_csv_path)
+    if not csv_path.exists():
+        logger.warning(f"Original reviews CSV not found at {csv_path}. Dates/ratings will be null.")
         return date_map, rating_map, helpful_map
 
-    orig_df = pd.read_csv(original_csv_path)
+    orig_df = pd.read_csv(csv_path)
     for _, row in orig_df.iterrows():
         rid = str(row.get("review_id", ""))
         if rid:
@@ -104,26 +132,33 @@ def build_review_lookup(original_csv_path: str) -> Tuple[Dict[str, Optional[str]
             helpful_val = row.get("helpful", 0)
             helpful_map[rid] = int(helpful_val) if pd.notna(helpful_val) else 0
 
-    print(f" -> Loaded date/rating/helpful for {len(date_map)} reviews from original CSV.")
+    logger.info(f"Loaded metadata for {len(date_map)} reviews from {csv_path.name}.")
     return date_map, rating_map, helpful_map
-
-
-
 
 # ── LLM Theme Insights ─────────────────────────────────────────────────────────
 
-# 인사이트 + evidence_quotes 3개를 한번에 생성하는 통합 프롬프트
 _THEME_SUMMARIZER_PROMPT = """You are an expert review data analyst producing content for a video buying guide.
 Analyze ALL the reviews below for the theme "{theme}" and return ONLY a valid JSON object.
-{trending_context}
+Theme trending status: {is_trending}
+Recent mentions in recent period: {recent_mention_count} ({recent_period_text})
+
 INSTRUCTIONS:
 1. First, analyze the patterns to form your insights (root_cause, affected_user_profile, temporal_pattern, purchase_guidance).
-2. Then, using those insights, select exactly 3 reviews as evidence_quotes that best represent this theme for a narrator to read aloud on camera. Prioritize quotes that are:
-   - Specific and vivid (concrete details, numbers, anecdotes)
-   - Diverse in sentiment (aim for at least 1 positive and 1 negative if available)
-   - High in community validation (higher helpful count = more credible)
-   - Written in English only
-   - Humorous or ironic when available (unintentionally funny phrasing, absurd situations, dark humor — these boost viewer retention)
+   - If is_trending is True, your temporal_pattern MUST explicitly state whether this is a NEW emerging issue or an ESCALATION of a pre-existing problem. This distinction is critical for the narrator.
+2. Then, select between 2 and 5 evidence_quotes using the SEQUENTIAL GREEDY method below.
+   Fewer is better — only include a quote if it adds a perspective not already covered.
+   - Written in English only.
+
+   SEQUENTIAL GREEDY SELECTION (follow this exact order):
+   a) ANCHOR (1st pick): The review with the highest Helpful count. This is the community-validated core evidence.
+      → selection_reason: "anchor"
+   b) CONTRAST (2nd pick): From the remaining reviews, pick the one with the OPPOSITE sentiment to the anchor AND the most specific/vivid detail. If the anchor is positive, this must be negative (or vice versa).
+      → selection_reason: "contrast"
+   c) HOOK (3rd pick, optional): From the remaining reviews, pick the most humorous, ironic, or memorably witty quote. If no genuinely funny quote exists, SKIP this — do not force it.
+      → selection_reason: "hook"
+   d) SUPPLEMENTARY (4th-5th picks, optional): Only if the theme has high review volume AND a remaining quote adds a genuinely new user context (e.g., different use environment, different failure mode) not covered by the first 2-3 picks.
+      → selection_reason: "supplementary"
+
 3. For each selected quote, copy the text EXACTLY as written — do not paraphrase.
 4. For each quote, set is_humorous to true if the quote contains genuinely funny, ironic, or memorably witty phrasing that would make a viewer smile. Examples:
    - A product's headline feature being its biggest flaw (e.g., "disable the AI to save battery")
@@ -138,9 +173,9 @@ OUTPUT JSON STRUCTURE (strictly follow this):
   "temporal_pattern": "When this issue typically occurs",
   "purchase_guidance": "Direct actionable advice for potential buyers",
   "evidence_quotes": [
-    {{"review_id": "exact ID from input", "text": "exact quote copied verbatim", "is_humorous": false}},
-    {{"review_id": "exact ID from input", "text": "exact quote copied verbatim", "is_humorous": false}},
-    {{"review_id": "exact ID from input", "text": "exact quote copied verbatim", "is_humorous": true}}
+    {{"review_id": "exact ID", "text": "exact quote verbatim", "is_humorous": false, "selection_reason": "anchor"}},
+    {{"review_id": "exact ID", "text": "exact quote verbatim", "is_humorous": false, "selection_reason": "contrast"}},
+    {{"review_id": "exact ID", "text": "exact quote verbatim", "is_humorous": true, "selection_reason": "hook"}}
   ]
 }}
 
@@ -148,11 +183,12 @@ Reviews for theme "{theme}" (sorted by community helpfulness, highest first):
 {reviews}
 """
 
-
 def get_theme_insights_from_llm(
     theme: str,
     group: pd.DataFrame,
     helpful_map: Dict[str, int],
+    rating_map: Dict[str, Optional[int]],
+    media_index: Dict[str, List[Dict[str, Any]]],
     client: genai.Client,
     model_id: str,
     is_trending: bool = False,
@@ -160,17 +196,6 @@ def get_theme_insights_from_llm(
     recent_period_text: str = "",
 ) -> Dict:
     """전체 리뷰를 helpful 순으로 정렬해 LLM에 전달, 인사이트 + evidence_quotes 3개 통합 생성."""
-
-    # 최근 급상승 테마일 경우 LLM에 추가 컨텍스트 제공
-    if is_trending:
-        trending_context = (
-            f"\n⚠️ TRENDING ALERT: This theme is surging in RECENT reviews. "
-            f"{recent_mention_count} mentions appeared in just the recent period ({recent_period_text}). "
-            f"In your temporal_pattern, explicitly state whether this is a NEW emerging issue "
-            f"or an ESCALATION of a pre-existing problem. This distinction is critical for the narrator.\n"
-        )
-    else:
-        trending_context = ""
 
     # helpful 순으로 정렬 (내림차순), evidence_quote 있는 행 우선
     group_sorted = group.copy()
@@ -189,15 +214,12 @@ def get_theme_insights_from_llm(
         if not quote:
             continue
         rid = str(r.get("review_id", ""))
+        stars = rating_map.get(rid)
+        star_str = str(stars) if stars is not None else "N/A"
         helpful = helpful_map.get(rid, 0)
-        sentiment = str(r.get("sentiment", "") or "")
-        user = str(r.get("user_profile", "") or "")
-        time_ctx = str(r.get("time_context", "") or "")
+        has_images = rid in media_index
         docs.append(
-            f"[ID:{rid} | helpful:{helpful} | {sentiment}]\n"
-            f"  quote: \"{quote}\"\n"
-            + (f"  user: {user}\n" if user else "")
-            + (f"  time: {time_ctx}\n" if time_ctx else "")
+            f'- [ID: {rid}] | Stars: {star_str} | Helpful: {helpful} | Has_Images: {has_images} | Text: "{quote}"'
         )
 
     if not docs:
@@ -208,7 +230,10 @@ def get_theme_insights_from_llm(
         }
 
     prompt = _THEME_SUMMARIZER_PROMPT.format(
-        theme=theme, reviews="\n".join(docs), trending_context=trending_context
+        theme=theme, reviews="\n".join(docs),
+        is_trending=is_trending,
+        recent_mention_count=recent_mention_count,
+        recent_period_text=recent_period_text,
     )
     try:
         response = client.models.generate_content(model=model_id, contents=prompt)
@@ -240,25 +265,27 @@ def generate_product_data_dict(
     top_themes: List[str],
     product_json_path: str,
 ) -> Dict[str, Any]:
-    """Build the product_data dict for the script agent."""
+    """script_agent를 위한 product_data 딕셔너리를 생성."""
     prod: Dict[str, Any] = {}
-    if os.path.exists(product_json_path):
-        with open(product_json_path, "r", encoding="utf-8") as f:
+    json_path = Path(product_json_path)
+    if json_path.exists():
+        with json_path.open("r", encoding="utf-8") as f:
             prod = json.load(f)
 
     return {
         "product_name": prod.get("product_title", "Unknown Product"),
+        "all_time_rating_count": int(prod.get("all_time_rating_count", 0)),
         "all_time_rating_avg": prod.get("all_time_rating_avg", 0.0),
         "all_time_rating_distribution": _convert_rating_dist(prod.get("all_time_rating_distribution", {})),
+        "recent_review_count": int(prod.get("recent_review_count", 0)),
         "recent_review_rating_avg": prod.get("recent_review_rating_avg", 0.0),
-        "recent_rating_distribution": _convert_rating_dist(prod.get("recent_rating_distribution", {})),
+        "recent_review_rating_distribution": _convert_rating_dist(prod.get("recent_rating_distribution", {})),
         "recent_period_text": prod.get("recent_period_text", ""),
         "recent_days": int(prod.get("recent_days", 0)),
-        "rating_drop": prod.get("rating_drop", 0.0),
-        "rating_drop_percent": prod.get("rating_drop_percent", 0),
+        "population_gap": prod.get("rating_drop", 0.0),
+        "population_gap_percent": prod.get("rating_drop_percent", 0),
         "reviews_analyzed_count": prod.get("reviews_analyzed_count", len(df)),
         "top_praised_themes": top_themes,
-        "screenshot_path": "one_product/amazon_page.png",
     }
 
 
@@ -293,7 +320,7 @@ def generate_theme_analysis_list(
     최근 리뷰 비중이 급상승한 테마를 감지하여 is_trending 플래그를 부여한다."""
     total_reviews = len(df)
     if "canonical_theme" not in df.columns:
-        print("Error: 'canonical_theme' column not found. Did review_analyzer finish?")
+        logger.error("'canonical_theme' column not found. Did review_analyzer finish?")
         return []
 
     themes_df = df[df["canonical_theme"].notna() & (df["canonical_theme"] != "")]
@@ -328,7 +355,7 @@ def generate_theme_analysis_list(
             recent_ratio = recent_count / total_recent
             alltime_ratio = len(group) / total_reviews
             # 최근 비중 ÷ 전체 비중 ≥ 2.0 → 트렌딩 (최소 3건 이상)
-            if alltime_ratio > 0 and (recent_ratio / alltime_ratio) >= 2.0 and recent_count >= 3:
+            if alltime_ratio > 0 and (recent_ratio / alltime_ratio) >= TRENDING_RATIO_THRESHOLD and recent_count >= MIN_RECENT_MENTIONS:
                 is_trending = True
 
         theme_scores.append({
@@ -348,25 +375,31 @@ def generate_theme_analysis_list(
     for t in theme_scores[10:]:
         if t["is_trending"] and t["theme_name"] not in top10_names:
             top10.append(t)
-            print(f"  📈 트렌딩 테마 강제 포함: {t['theme_name']} "
-                  f"(최근 {t['recent_mention_count']}건, 전체 {len(t['group'])}건)")
+            logger.info(f"📈 트렌딩 테마 강제 포함: {t['theme_name']} "
+                        f"(최근 {t['recent_mention_count']}건, 전체 {len(t['group'])}건)")
 
     top_themes_list = top10
     
-    results = []
-    for item in top_themes_list:
+    # ── 테마별 인사이트 병렬 처리 ──────────────────────────────────────────────
+    logger.info(f"Generating insights for {len(top_themes_list)} themes (parallel)...")
+    
+    def process_item(item):
         theme_name = item["theme_name"]
         group = item["group"]
         is_trending = item["is_trending"]
         recent_mention_count = item["recent_mention_count"]
 
-        trend_tag = " 📈 TRENDING" if is_trending else ""
-        print(f"  -> Processing Theme: {theme_name} ({len(group)} reviews, "
-              f"recent: {recent_mention_count}){trend_tag}")
+        # LLM 호출
+        result = get_theme_insights_from_llm(
+            theme_name, group, helpful_map, rating_map, media_index,
+            client, model_id,
+            is_trending=is_trending,
+            recent_mention_count=recent_mention_count,
+            recent_period_text=recent_period_text,
+        )
 
         mention_count = len(group)
         mention_percent = round((mention_count / total_reviews) * 100, 1) if total_reviews else 0
-
         sc = group["sentiment"].value_counts()
         sent_dist = {
             "positive": int(sc.get("Positive", 0)),
@@ -374,15 +407,7 @@ def generate_theme_analysis_list(
             "neutral": int(sc.get("Neutral", 0)),
         }
 
-        # 전체 리뷰를 helpful 순으로 LLM에 전달 → 인사이트 + evidence_quotes 3개 통합 생성
-        result = get_theme_insights_from_llm(
-            theme_name, group, helpful_map, client, model_id,
-            is_trending=is_trending,
-            recent_mention_count=recent_mention_count,
-            recent_period_text=recent_period_text,
-        )
-
-        # LLM이 선택한 review_id 기반으로 메타데이터 조인
+        # evidence_quotes 가공
         llm_quotes = result.get("evidence_quotes", [])
         evidence_quotes = []
         seen_rids: set = set()
@@ -390,42 +415,52 @@ def generate_theme_analysis_list(
             rid = str(eq.get("review_id", "")).strip()
             text = str(eq.get("text", "")).strip()
 
-            # LLM 환각 방지: 실제 존재하지 않는 review_id 무시
-            if not rid or rid not in valid_rids:
-                print(f"    ⚠️  LLM이 없는 review_id 반환: '{rid}' — 건너뜀")
-                continue
-            # 중복 review_id 방지
-            if rid in seen_rids:
+            if not rid or rid not in valid_rids or rid in seen_rids:
                 continue
             seen_rids.add(rid)
 
             has_media = rid in media_index
-            m_paths = [m["path"] for m in media_index[rid]] if has_media else []
-            m_descs = [m["desc"] for m in media_index[rid]] if has_media else []
+            media_info = []
+            if has_media:
+                for m in media_index[rid]:
+                    media_info.append({
+                        "path": m["path"],
+                        "broll_description": m["broll_description"],
+                        "visual_evidence": m["visual_evidence"],
+                        "shot_type": m["shot_type"],
+                        "is_funny": m["is_funny"],
+                        "text_in_image": m.get("text_in_image", ""),
+                        "face_detected": False # Placeholder
+                    })
 
-            # 해당 review_id의 sentiment 조회
+            # 원본 데이터에서 텍스트와 감정/평점 정보를 정확히 가져옴 (Verbatim Enforcement)
             row_match = group[group["review_id"].astype(str) == rid]
-            sentiment = str(row_match["sentiment"].iloc[0]) if not row_match.empty else "Neutral"
-
+            if row_match.empty:
+                # valid_rids 체크를 거치므로 여기 올 가능성은 희박함
+                actual_text = text
+                sentiment = "Neutral"
+            else:
+                actual_text = str(row_match["evidence_quote"].iloc[0]).strip()
+                sentiment = str(row_match["sentiment"].iloc[0])
+            
             star_rating = rating_map.get(rid)
             if star_rating is None:
                 star_rating = 5 if sentiment == "Positive" else (1 if sentiment == "Negative" else 3)
 
             evidence_quotes.append({
-                "text": text,
+                "text": actual_text,
                 "sentiment": sentiment,
                 "star_rating": int(star_rating),
                 "review_id": rid,
                 "review_date": date_map.get(rid),
                 "helpful_count": helpful_map.get(rid, 0),
                 "is_humorous": bool(eq.get("is_humorous", False)),
+                "selection_reason": str(eq.get("selection_reason", "anchor")),
                 "has_media": has_media,
-                "media_paths": m_paths,
-                "media_descriptions": m_descs,
-                "face_detected": [False] * len(m_paths),
+                "media_info": media_info,
             })
 
-        results.append({
+        return {
             "theme_name": str(theme_name),
             "mention_count": int(mention_count),
             "mention_percent": float(mention_percent),
@@ -437,7 +472,11 @@ def generate_theme_analysis_list(
             "temporal_pattern": result.get("temporal_pattern", ""),
             "purchase_guidance": result.get("purchase_guidance", ""),
             "evidence_quotes": evidence_quotes,
-        })
+        }
+
+    # ThreadPoolExecutor를 사용한 병렬 처리 (최대 테마 수만큼 쓰레드 생성)
+    with ThreadPoolExecutor(max_workers=min(len(top_themes_list), 10)) as executor:
+        results = list(executor.map(process_item, top_themes_list))
 
     return results
 
@@ -450,40 +489,44 @@ def main():
     client = genai.Client()
     model_id = MODELS["analysis"]
 
-    extracted_csv = os.path.join(args.output_dir, "buying_guide_extracted.csv")
-    cleaned_csv = os.path.join(args.input_dir, "cleaned_reviews.csv")
-    product_json = os.path.join(args.input_dir, "product.json")
+    input_dir = Path(args.input_dir)
+    output_dir = Path(args.output_dir)
+    
+    extracted_csv = output_dir / "buying_guide_extracted.csv"
+    cleaned_csv = input_dir / "cleaned_reviews.csv"
+    product_json = input_dir / "product.json"
 
-    if not os.path.exists(extracted_csv):
-        print(f"Error: {extracted_csv} not found. Please run absa.py first.")
+    if not extracted_csv.exists():
+        logger.error(f"{extracted_csv} not found. Please run absa.py first.")
         sys.exit(1)
 
     df = pd.read_csv(extracted_csv)
 
     media_index = build_media_index(
-        os.path.join(args.output_dir, "movies_meta", "*_meta.json"),
-        os.path.join(args.output_dir, "photos_meta", "*_meta.json"),
-        input_dir=args.input_dir,
-        output_dir=args.output_dir
+        str(output_dir / "movies_meta" / "*_meta.json"),
+        str(output_dir / "photos_meta" / "*_meta.json"),
+        input_dir=str(input_dir),
+        output_dir=str(output_dir)
     )
 
-    date_map, rating_map, helpful_map = build_review_lookup(cleaned_csv)
+    date_map, rating_map, helpful_map = build_review_lookup(str(cleaned_csv))
 
-    print("Computing top themes...")
+    logger.info("Computing top themes...")
     top_themes = compute_top_themes(df, n=3)
     
-    print("Generating product data dict...")
-    product_data = generate_product_data_dict(df, top_themes, product_json)
+    logger.info("Generating product data dict...")
+    product_data = generate_product_data_dict(df, top_themes, str(product_json))
 
     # product.json에서 최근 기간 정보 로드
-    prod: Dict[str, Any] = {}
-    if os.path.exists(product_json):
-        with open(product_json, "r", encoding="utf-8") as f:
-            prod = json.load(f)
-    recent_start_date = prod.get("recent_start_date")  # "2025-10-31" 형태
-    recent_period_text = prod.get("recent_period_text", "")
+    prod_meta: Dict[str, Any] = {}
+    if product_json.exists():
+        with product_json.open("r", encoding="utf-8") as f:
+            prod_meta = json.load(f)
+    
+    recent_start_date = prod_meta.get("recent_start_date")
+    recent_period_text = prod_meta.get("recent_period_text", "")
 
-    print("Generating theme analysis list (LLM 통합 호출 — 테마당 1회)...")
+    logger.info("Generating theme analysis list (LLM 통합 호출 — 테마별 병렬 처리)...")
     theme_analysis = generate_theme_analysis_list(
         df=df,
         media_index=media_index,
@@ -501,12 +544,24 @@ def main():
         "themes": theme_analysis
     }
 
-    out_path = os.path.join(args.output_dir, "summary.json")
-    os.makedirs(args.output_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
+    out_path = output_dir / "summary.json"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as f:
         json.dump(final_output, f, ensure_ascii=False, indent=2)
 
-    print(f"✅ Hierarchical summary saved to {out_path}")
+    logger.info(f"✅ Hierarchical summary saved to {out_path}")
+
+    # Agent별 필터링된 summary 파일 생성
+    original_size = out_path.stat().st_size
+    logger.info(f"Generating agent-filtered summary files (source: {original_size:,} bytes)...")
+    for profile_name, profile_def in FILTER_PROFILES.items():
+        filtered = apply_filter(final_output, profile_def)
+        filter_path = output_dir / f"summary_{profile_name}.json"
+        with filter_path.open("w", encoding="utf-8") as f:
+            json.dump(filtered, f, ensure_ascii=False, indent=2)
+        filtered_size = filter_path.stat().st_size
+        reduction = round(100 * (1 - filtered_size / original_size), 1)
+        logger.info(f"  ✅ {filter_path.name}: {filtered_size:,} bytes ({reduction}% reduction)")
 
 if __name__ == "__main__":
     main()

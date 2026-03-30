@@ -15,16 +15,16 @@ TMP_DIR = os.path.join(PROJ_ROOT, "tmp")
 
 # ── Gemini API 모델 ID ──────────────────────────────────────────────────────
 MODELS = {
-    "analysis": "gemini-3.1-flash-lite-preview",     # 리뷰 분석, 데이터 처리
+    "analysis": "gemini-3-flash-preview",     # 리뷰 분석, 데이터 처리
     "tts": "gemini-2.5-pro-preview-tts",             # TTS 나레이션 합성
-    "stt": "gemini-3.1-flash-lite-preview",           # STT 단어 정렬
+    "stt": "gemini-3-flash-preview",           # STT 단어 정렬
     "image_gemini": "gemini-3.1-flash-image-preview", # 이미지 생성 (Gemini)
     "video": "veo-3.1-generate-preview",                                 # 영상 생성
 }
 
 # ── TTS 설정 ─────────────────────────────────────────────────────────────────
-TTS_VOICE = "Achird"
-TTS_SPEED = 1.1        # FFmpeg atempo 배율 (1.0 = 후처리 없음)
+TTS_VOICE = "Gacrux"
+TTS_SPEED = 1.0       # FFmpeg atempo 배율 (1.0 = 후처리 없음)
 TTS_SAMPLE_RATE = 24000
 TTS_SAMPLE_WIDTH = 2   # 16-bit PCM
 TTS_CHANNELS = 1       # mono

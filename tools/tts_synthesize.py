@@ -55,6 +55,7 @@ async def generate_tts(
         full_prompt = f"{system_instruction}\n\n---\n\n{prompt}"
 
     config = types.GenerateContentConfig(
+        temperature=1.5,
         response_modalities=["AUDIO"],
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(

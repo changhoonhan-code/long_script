@@ -9,6 +9,7 @@ This workflow generates block-level TTS narration based on the finalized script 
 ## Prerequisite Check
 
 Verify the existence of the following file:
+
 - `datas/script_output.json`
 
 > [!WARNING]
@@ -16,9 +17,20 @@ Verify the existence of the following file:
 
 ---
 
-## Step 0: System Prompt Setup
+## Step 0: Session Cleanup
 
-1. Review `reviewlens_narration_agent/SKILL.md` — absorb the 4-Element Framework (§3), Directing Vocabulary (§4), and Block-Type Directing Map (§6).
+Remove stale artifacts from any previous Phase 2 session to prevent carry-over contamination:
+
+```bash
+rm -f ./tmp/flat_text_flags.json
+rm -f ./tmp/head_writer_changelog.txt
+```
+
+---
+
+## Step 0.5: System Prompt Setup
+
+1. Load `reviewlens_narration_agent/SKILL.md` — this is the complete authoring reference for all steps below (prompt format, directing vocabulary, pacing archetypes, block-type map, anti-patterns).
 2. Write the **Audio Profile + Scene** template from SKILL §2 to `./tmp/tts_system.txt`. This file is used for every block and does not change.
 
 ```bash
@@ -28,62 +40,35 @@ cat ./tmp/tts_system.txt
 
 ---
 
-## Step 1: Per-Block TTS Prompt Writing & Synthesis
+## Step 1: Per-Block Prompt Writing
 
-Load `datas/script_output.json` and iterate through every block across all scenes.
+Load `datas/script_output.json` and write `./tmp/tts_prompt_{block_id}.txt` for every block across all scenes.
 
-### 1.1 Prompt Authoring Rules
+Each prompt file has two layers:
 
-Each prompt file has two layers: **Director's Notes (macro)** and **Inline-Directed Transcript (micro)**.
+- **Director's Notes (macro)** — archetype label, tone, tonal context from previous block (max 2 lines). See SKILL §2 Step 2, §5 (archetypes), §6 (bgm_mood alignment).
+- **Inline-Directed Transcript (micro)** — narration text with per-sentence bracket directions. See SKILL §4 (directing vocabulary), §3 (bracket tags), §7 (anti-patterns).
 
-#### Director's Notes (1-2 lines)
+> **Key rules**: no copy-paste opening brackets across blocks — every block's opening direction must be unique. See SKILL §7 Anti-Patterns for full checklist.
 
-1. **Select archetype** from the Pacing Archetypes (SKILL §5) — label it in Notes.
-2. **Read `bgm_mood`** and align the tone line:
-   - `Bright` / `Neutral` → Warm, conversational, Vocal Smile territory
-   - `Tense` / `Dark` → Gravitas Drop territory, slower pace
-   - `Silence` → Voice carries ALL emotion — Archetypes A or C only
-   - `Triumphant` → Firm confidence, slightly elevated energy
-3. **Context line**: Include the previous block's last sentence. Omit for first block.
-4. **Max 2 lines** (excluding Context) — the macro layer must stay concise.
+---
 
-#### Inline Directions (per-sentence)
+## Step 2: Synthesis
 
-1. **Write a natural-language bracket before each sentence** describing the specific delivery: pitch, pace, breath, emphasis. Be precise — name specific words.
-2. **Name specific words** for emphasis — never write "emphasize the number" without specifying which number and which technique.
-3. **NO copy-paste**: Every block must have unique opening direction brackets. Check the Anti-Pattern table (SKILL §7) before finalizing.
-4. **Naturalness over precision** — inline directions should read like a director talking to an actor, not a specification document.
+After writing **all** `tmp/tts_prompt_*.txt` files, run the automation runner:
 
-### 1.2 Tonal Context Rules
-
-- **First block**: Omit the Context line in Director's Notes.
-- **Subsequent blocks**: Include the previous block's last sentence as the Context line.
-- **Tonal transitions**: When `bgm_mood` changes between consecutive blocks (e.g., Bright → Tense), signal the shift in the opening bracket of the Transcript:
-
-```text
-[Shift from warm overview energy to analytical precision. Measured, clinical opening.]
+```bash
+python tools/runner_phase2_tts.py
 ```
 
-### 1.3 Prompt File Assembly & TTS Invocation
+The runner handles synthesis + QA + retries + manifest in a single pass:
 
-Save each block's prompt to `./tmp/tts_prompt_{block_id}.txt` following SKILL §2 format.
+- Each block synthesized, then evaluated by `audio_evaluator.py` (Gemini multimodal)
+- QA checks: **tag misfire** (bracket tags read aloud) + **monotone/quality** + **completeness**
+- Up to **3 attempts** per block (initial + 2 retries)
+- Writes `datas/narration_audio/manifest.json` with `qa_passed` and `qa_reason` per block
 
-**Inline direction example** — sprint scaffolding → slow reveal:
-
-```text
-[Speed up noticeably — rapid-fire through these numbers as scaffolding] 5-star reviews account for 67% of all ratings — 2,866 buyers.
-4-star: 427.
-3-star: 256.
-2-star: 128.
-[Full stop. Drop to half speed, weight every digit with sharp consonants] And 598 one-star reviews — a 14% share.
-```
-
-**em-dash warning** — em-dashes do **not** reliably trigger pause behavior in Gemini TTS. Apply the following rules:
-
-- **Parenthetical em-dashes** (e.g., "mounted off-center — to the left side") → keep as `—`. Short declarative sentences already handle rhythm.
-- **Intentional dramatic pause** → use an inline direction: `[Brief pause, then drop pitch]`. Only when preceded by a fast section — isolated pauses create drag, not contrast.
-
-Then invoke:
+**Manual single-block fallback** (re-generating one specific block only):
 
 ```bash
 python tools/tts_synthesize.py \
@@ -93,65 +78,66 @@ python tools/tts_synthesize.py \
     --model        gemini-2.5-pro-preview-tts
 ```
 
-The tool outputs JSON to stdout:
-
-```json
-{"audio_path": "datas/narration_audio/{BLOCK_ID}.wav", "actual_duration_sec": 4.235}
-```
-
-**Collect every block's output** — you will need `actual_duration_sec` for the manifest.
-
----
-
-## Step 2: Manifest Build
-
-After all blocks are synthesized, build `datas/narration_audio/manifest.json` from the collected TTS outputs:
+**Manifest schema**:
 
 ```jsonc
 {
   "<block_id>": {
     "audio_path": "datas/narration_audio/<block_id>.wav",
-    "actual_duration_sec": 4.235
-  },
-  // ... one entry per block
+    "actual_duration_sec": 4.235,       // MUST be this key — not "duration_sec"
+    "qa_passed": true,                  // false = exhausted all 3 retry attempts
+    "qa_reason": "Natural delivery..."  // evaluator's reason — use to diagnose failures
+  }
 }
 ```
 
 > [!IMPORTANT]
 > The manifest key **must** be `actual_duration_sec` (not `duration_sec`). This is the standard schema shared by `tts_synthesize.py`, `word_align.py`, and all runner scripts.
 
-Save the manifest file before proceeding to Step 3.
-
 ---
 
 ## Step 3: Quality Check & Re-generation
 
-Before running timestamp alignment, verify the TTS outputs:
+Tag misfire and monotone/quality checks are automated by `audio_evaluator.py` inside the runner. Remaining manual checks:
 
-1. **File integrity**: Confirm all WAV files in `datas/narration_audio/` are non-zero bytes.
+1. **QA failures**: Scan `manifest.json` for `qa_passed: false` — these exhausted all 3 retries. Read `qa_reason` to diagnose, revise prompt, re-generate.
+2. **Block count**: Manifest entries = blocks in `script_output.json`.
+3. **File integrity**: All WAV files non-zero bytes.
+
    ```bash
-   # Windows (bash): list WAV files with sizes — any 0-byte file is a failure
+   # List WAV files with sizes — any 0-byte file is a failure
    ls -la datas/narration_audio/*.wav
    ```
-2. **Block count**: Confirm the manifest contains the same number of entries as blocks in `script_output.json`.
-3. **File size check**: Flag any WAV file under **10 KB** — this almost always indicates a silent or corrupt file.
-4. **Duration range check**: For each block in the manifest, verify `actual_duration_sec` is within **2.0 – 90.0 seconds**. Values outside this range indicate a TTS failure.
-5. **Duration vs. narration length** (pacing sanity): A rough check — English TTS reads approximately 130–160 words per minute (≈ 0.375–0.46 sec/word). For any block:
-   - Calculate: `word_count / actual_duration_sec`
-   - Flag if result is outside **1.5 – 4.0 words/sec** (too fast = garbled, too slow = padded silence).
 
-### Re-generation Procedure
+4. **File size**: Flag any WAV under **10 KB** — silent or corrupt.
+5. **Duration range**: `actual_duration_sec` must be **2.0 – 90.0 seconds**.
+6. **Pacing sanity**: `word_count / actual_duration_sec` must be **1.5 – 4.0 words/sec** (English TTS ~130–160 wpm).
+
+7. **Flat text flags**: Check `tmp/flat_text_flags.json` (written by the Narration Agent in Step 1).
+   - `minor` flags: The Narration Agent compensated through directing. Note them but no action required.
+   - `major` flags: The narration text itself is too flat for TTS direction to save. **Action**: Manually revise the `narration` field in `datas/script_output.json` for the flagged block(s), then re-write the TTS prompt and re-run synthesis for those blocks only.
+
+   ```bash
+   # After revising narration in script_output.json, re-write the prompt and re-synthesize:
+   # 1. Rewrite tmp/tts_prompt_{block_id}.txt with updated narration
+   # 2. Re-run single-block synthesis:
+   python tools/tts_synthesize.py \
+       --prompt-file  ./tmp/tts_prompt_{BLOCK_ID}.txt \
+       --system-file  ./tmp/tts_system.txt \
+       --output       datas/narration_audio/{BLOCK_ID}.wav
+   ```
+
+### Re-generation
 
 For any flagged block:
-1. Revise the inline directions in `./tmp/tts_prompt_{block_id}.txt` — make directions more specific, referencing Directing Vocabulary (SKILL §4).
-2. Re-run `tts_synthesize.py` for that block only.
-3. Update the block's `actual_duration_sec` in `manifest.json`.
+
+1. Read `qa_reason` in manifest — tag misfire vs. monotone vs. other.
+2. Revise `./tmp/tts_prompt_{block_id}.txt` per SKILL §4 Directing Vocabulary.
+3. Re-run manual single-block fallback (Step 2) and update `manifest.json`.
 
 ---
 
 ## Step 4: Word-Level Timestamp Alignment
-
-Once all blocks pass quality check, synchronize word-level timestamps:
 
 ```bash
 python tools/word_align.py \
@@ -162,7 +148,8 @@ python tools/word_align.py \
     --updated-script datas/final_script_with_narration.json
 ```
 
-This produces:
+Produces:
+
 - `datas/word_timestamps.json` — per-word `start` / `end` timestamps (seconds, 3 decimal places)
 - `datas/final_script_with_narration.json` — script with `narration_audio` field, `absolute_start_sec` / `absolute_end_sec` timeline, and `total_duration_sec`
 

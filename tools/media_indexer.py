@@ -9,8 +9,9 @@ from typing import List, Literal, Optional
 import pandas as pd
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
+import re
 
 from config import MODELS, MAX_RETRIES
 
@@ -63,7 +64,7 @@ def _build_claims_text(review_id: str, context_rows: pd.DataFrame) -> str:
 # ── Video Analysis ─────────────────────────────────────────────────────────────
 async def analyze_video(client: genai.Client, video_path: str, review_id: str, context_rows: pd.DataFrame, product_name: str, semaphore: asyncio.Semaphore, config: dict) -> Optional[List[VideoFeature]]:
     filename = os.path.basename(video_path)
-    model_id = config.get("model_id", "gemini-3.1-flash-lite-preview")
+    model_id = config.get("model_id", "gemini-3-flash-preview")
     temperature = config.get("temperature", 0.1)
     max_retries = config.get("max_retries", 3)
     polling_timeout = config.get("polling_timeout_sec", 300)
@@ -115,7 +116,8 @@ Your task is to act as a VALIDATOR: Does this video visually or acoustically PRO
 3. If the video shows multiple distinct claims, return multiple features with accurate timestamps.
 4. `visual_evidence` must describe exactly what is seen or heard to prove the claim.
 5. If the video is generic, black screen, or proves nothing, set `is_helpful_for_guide: false`.
-6. English Only: All extractions MUST be in precise English.
+6. `is_funny`: If the video shows humorous usage, funny accidents, or the reviewer is jokes/sarcastic, set `is_funny: true`.
+7. English Only: All extractions MUST be in precise English.
 
 # FIELD DEFINITIONS
 - video_filename: Must be exactly "{filename}"
@@ -124,43 +126,47 @@ Your task is to act as a VALIDATOR: Does this video visually or acoustically PRO
 - search_keywords: 3-5 standard B-roll SEO nouns based on visual prominence.
 """
         features = None
-        for attempt in range(1, max_retries + 1):
-            try:
-                print(f"   ↳ Validator 추출 중 (시도 {attempt})...")
-                response = await client.aio.models.generate_content(
-                    model=model_id,
-                    contents=[myfile, prompt],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=VideoAnalysisResponse,
-                        temperature=temperature,
-                    ),
-                )
-                raw = getattr(response, "text", "")
-                if raw.startswith("```json"):
-                    raw = raw.split("```json", 1)[1]
-                if raw.endswith("```"):
-                    raw = raw.rsplit("```", 1)[0]
-                parsed = json.loads(raw.strip())
-                features = [VideoFeature(**x) for x in parsed.get("results", [])]
-                print(f"   ↳ 추출 성공 ({len(features)}개 피처)")
-                break
-            except Exception as e:
-                print(f"   ⚠️ API 호출 실패 (시도 {attempt}): {e}")
-                wait = 2 ** attempt if ("429" in str(e) or "503" in str(e)) else 2 * attempt
-                await asyncio.sleep(wait)
-
         try:
-            await asyncio.to_thread(client.files.delete, name=myfile.name)
-            print("   ↳ 서버 파일 정리 완료")
-        except Exception as e:
-            print(f"   ⚠️ 파일 삭제 에러: {e}")
+            for attempt in range(1, max_retries + 1):
+                try:
+                    print(f"   ↳ Validator 추출 중 (시도 {attempt})...")
+                    response = await client.aio.models.generate_content(
+                        model=model_id,
+                        contents=[myfile, prompt],
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=VideoAnalysisResponse,
+                            temperature=temperature,
+                        ),
+                    )
+                    raw = getattr(response, "text", "")
+                    if raw.startswith("```json"):
+                        raw = raw.split("```json", 1)[1]
+                    if raw.endswith("```"):
+                        raw = raw.rsplit("```", 1)[0]
+                    parsed = json.loads(raw.strip())
+                    features = [VideoFeature(**x) for x in parsed.get("results", [])]
+                    print(f"   ↳ 추출 성공 ({len(features)}개 피처)")
+                    break
+                except Exception as e:
+                    print(f"   ⚠️ API 호출 실패 (시도 {attempt}): {e}")
+                    wait = 2 ** attempt if ("429" in str(e) or "503" in str(e)) else 2 * attempt
+                    await asyncio.sleep(wait)
+        finally:
+            try:
+                await asyncio.to_thread(client.files.delete, name=myfile.name)
+                print("   ↳ 서버 파일 정리 완료")
+            except Exception as e:
+                print(f"   ⚠️ 파일 삭제 에러: {e}")
 
         return features
 
 # ── Image Analysis ─────────────────────────────────────────────────────────────
-def _resize_image_sync(image_path: str, max_size: int = 680) -> bytes:
+def _resize_image_sync(image_path: str, max_size: int = 1024) -> bytes:
     with Image.open(image_path) as img:
+        # EXIF 회전 정보 보정
+        img = ImageOps.exif_transpose(img)
+        
         img.thumbnail((max_size, max_size))
         if img.mode != "RGB":
             img = img.convert("RGB")
@@ -198,6 +204,7 @@ Your task is to act as a VALIDATOR: Does this image visually PROVE or SHOW what 
 3. If the image shows multiple distinct claims, return multiple features.
 4. `visual_evidence` must describe exactly what is seen in the image.
 5. If the image is generic (box, selfie, etc.) that proves nothing, set `is_helpful_for_guide: false`.
+6. `is_funny`: If there's something humorous or remarkable (in a funny way) in the image, set `is_funny: true`.
 
 # FIELD DEFINITIONS
 - image_filename: Exactly "{filename}"
@@ -281,7 +288,11 @@ class MediaIndexer:
 
     async def _analyze_one_video(self, filename: str, guide_df: pd.DataFrame, product_name: str, semaphore: asyncio.Semaphore) -> Optional[List[VideoFeature]]:
         video_path = os.path.join(self.movies_dir, filename)
-        review_id = filename.split("_")[0] if "_" in filename else os.path.splitext(filename)[0]
+        
+        # 파일명에서 Review ID 추출 (예: R12345_xxx.mp4 -> R12345)
+        match = re.match(r'^([A-Z0-9]+)', filename)
+        review_id = match.group(1) if match else (filename.split("_")[0] if "_" in filename else os.path.splitext(filename)[0])
+        
         context_rows = guide_df[guide_df["review_id"] == review_id] if not guide_df.empty and "review_id" in guide_df.columns else pd.DataFrame()
         
         features = await analyze_video(self.client, video_path, review_id, context_rows, product_name, semaphore, self.config)
@@ -296,7 +307,11 @@ class MediaIndexer:
 
     async def _analyze_one_image(self, filename: str, guide_df: pd.DataFrame, product_name: str, semaphore: asyncio.Semaphore) -> Optional[List[ImageFeature]]:
         image_path = os.path.join(self.images_dir, filename)
-        review_id = filename.split("_")[0] if "_" in filename else os.path.splitext(filename)[0]
+        
+        # 파일명에서 Review ID 추출
+        match = re.match(r'^([A-Z0-9]+)', filename)
+        review_id = match.group(1) if match else (filename.split("_")[0] if "_" in filename else os.path.splitext(filename)[0])
+        
         context_rows = guide_df[guide_df["review_id"] == review_id] if not guide_df.empty and "review_id" in guide_df.columns else pd.DataFrame()
         
         features = await analyze_image(self.client, image_path, review_id, context_rows, product_name, semaphore, self.config)

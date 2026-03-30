@@ -25,7 +25,7 @@ description: B-roll mapping and AI media generation guide for Phase 3. Maps scri
 
 ## summary.json 참조 필드
 
-> The B-roll Agent reads summary.json for one narrow purpose: determining which evidence quote blocks have buyer-uploaded media available, and accessing those media paths for asset mapping.
+> The B-roll Agent reads `summary_broll.json` (filtered from `datas/summary.json` via `filter_summary.py --profile broll`) for one narrow purpose: determining which evidence quote blocks have buyer-uploaded media available, and accessing those media paths for asset mapping. The filtered file contains only `has_media: true` quotes with their media paths.
 
 | Field Path | Type | Purpose |
 | --- | --- | --- |
@@ -113,11 +113,10 @@ The video follows a **fixed 6-scene sequence**. Use this as a guide when assessi
 | # | Scene | Duration | Key Direction |
 | --- | --- | --- | --- |
 | 1 | **Hook** | ~30s | Fast, dynamic. Rating drop emphasis. |
-| 2 | **Product Overview** | ~45s | Amazon screenshot pan. 3-hit data teaser. |
-| 3 | **Rating Deep Dive** | ~1.25min | Comparison frame dwell. 5–8s shots. |
-| 4 | **Theme Breakdown** | ~5min | 3-Layer Evidence mandatory per theme. |
-| 5 | **Verdict** | ~1min | Clean, confident. Minimal B-roll. |
-| 6 | **Outro** | ~30s | CTA screen. |
+| 2 | **Rating Deep Dive** | ~1.25min | Comparison frame dwell. 5–8s shots. |
+| 3 | **Theme Breakdown** | ~5min | 3-Layer Evidence mandatory per theme. |
+| 4 | **Verdict** | ~1min | Clean, confident. Minimal B-roll. |
+| 5 | **Outro** | ~30s | CTA screen. |
 
 ---
 

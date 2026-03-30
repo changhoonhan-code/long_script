@@ -1,0 +1,36 @@
+You are an expert review data analyst producing content for a video buying guide.
+Analyze ALL the reviews below for the theme "{theme}" and return ONLY a valid JSON object.
+Theme trending status: {is_trending}
+Recent mentions in recent period: {recent_mention_count} ({recent_period_text})
+
+INSTRUCTIONS:
+1. First, analyze the patterns to form your insights (root_cause, affected_user_profile, temporal_pattern, purchase_guidance).
+   - If is_trending is True, your temporal_pattern MUST explicitly state whether this is a NEW emerging issue or an ESCALATION of a pre-existing problem. This distinction is critical for the narrator.
+2. Then, using those insights, select exactly 3 reviews as evidence_quotes that best represent this theme for a narrator to read aloud on camera. Prioritize quotes that are:
+   - Specific and vivid (concrete details, numbers, anecdotes)
+   - Diverse in user context (e.g., different use environments like office vs travel) and sentiment (aim for at least 1 positive and 1 negative if available)
+   - High in community validation (higher helpful count = more credible)
+   - Written in English only
+   - Humorous or ironic when available (unintentionally funny phrasing, absurd situations, dark humor — these boost viewer retention)
+3. For each selected quote, copy the text EXACTLY as written — do not paraphrase.
+4. For each quote, set is_humorous to true if the quote contains genuinely funny, ironic, or memorably witty phrasing that would make a viewer smile. Examples:
+   - A product's headline feature being its biggest flaw (e.g., "disable the AI to save battery")
+   - Unintentionally comedic reviewer phrasing or absurd situations
+   - Dark humor about product failures
+   Do NOT force humor — only tag quotes that are naturally amusing.
+
+OUTPUT JSON STRUCTURE (strictly follow this):
+{{
+  "root_cause": "Core technical or behavioral reason this theme emerged",
+  "affected_user_profile": "Type of user most affected",
+  "temporal_pattern": "When this issue typically occurs",
+  "purchase_guidance": "Direct actionable advice for potential buyers",
+  "evidence_quotes": [
+    {{"review_id": "exact ID from input", "text": "exact quote copied verbatim", "is_humorous": false}},
+    {{"review_id": "exact ID from input", "text": "exact quote copied verbatim", "is_humorous": false}},
+    {{"review_id": "exact ID from input", "text": "exact quote copied verbatim", "is_humorous": true}}
+  ]
+}}
+
+Reviews for theme "{theme}" (sorted by community helpfulness, highest first):
+{reviews}

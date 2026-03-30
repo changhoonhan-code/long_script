@@ -5,7 +5,14 @@
       "Bash(cat *)",
       "Bash(wc -l *)",
       "Bash(cd *)",
-      "Bash(python *)"
+      "Bash(python *)",
+      "Bash(PYTHONUTF8=1 python tools/absa.py --input-dir one_product/ --output-dir datas/)",
+      "Bash(PYTHONUTF8=1 python tools/media_indexer.py --input-dir one_product/ --output-dir datas/)",
+      "Bash(PYTHONUTF8=1 python tools/data_bridge.py --input-dir one_product/ --output-dir datas/)",
+      "Bash(python3:*)",
+      "Bash(pip install:*)",
+      "Bash(ffmpeg -f concat -safe 0 -i datas/narration_audio/concat.txt -c copy datas/narration_audio/full_narration.wav -y)",
+      "Bash(ffmpeg -f concat -safe 0 -i concat.txt -c copy full_narration.wav -y)"
     ]
   }
 }

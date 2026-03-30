@@ -18,6 +18,14 @@ Verify the existence of the following files:
 > [!WARNING]
 > If any of the above are missing, output a **warning message**: "Phase 2 (Narration) is not complete. Please run `/phase2_narration` first."
 
+## Step 0: Prepare Filtered Data
+
+Generate B-roll agent-specific filtered view of summary.json (keeps only `has_media: true` quotes with media paths):
+
+```bash
+python tools/filter_summary.py --profile broll
+```
+
 ## Execution Procedure (Showrunner Action)
 
 ### 3-1. B-roll Mapping

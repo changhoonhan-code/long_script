@@ -23,7 +23,7 @@ Run in order:
 
 | Phase | Command | Completion Marker |
 | --- | --- | --- |
-| 0 — Data Absorption | `/phase0_data` | `datas/mapped_data.json` |
+| 0 — Data Absorption | `/phase0_data` | `datas/summary.json` |
 | 1-A — Script Writing | `/phase1_write` | `datas/draft_script.json` |
 
 ### Step 2 — MANDATORY SESSION BREAK
@@ -35,7 +35,7 @@ Phase 1-A complete. draft_script.json has been saved.
 
 ⚠️  START A NEW CONVERSATION and run /phase1_review
      Running the review in this same session causes confirmation bias
-     and defeats the purpose of the 4-agent relay check.
+     and defeats the purpose of the 4-agent relay + Head Writer polish.
 ```
 
 **Do NOT proceed to Phase 1-B in this session under any circumstances.**
@@ -58,7 +58,7 @@ If work is interrupted, check markers in order and resume from the phase after t
 
 | Phase | Completion Marker | Rollback |
 | --- | --- | --- |
-| 0 | `datas/mapped_data.json` | Delete `datas/theme_analysis.json`, `datas/mapped_data.json` |
+| 0 | `datas/summary.json` | Delete `datas/theme_analysis.json`, `datas/mapped_data.json`, `datas/summary.json` |
 | 1 | `datas/script_output.json` | Delete `datas/scene_outline.json`, `datas/draft_script.json`, `datas/script_output.json` |
-| 2 | `datas/narration_audio/manifest.json` | Delete `datas/narration_audio/` |
+| 2 | `datas/narration_audio/manifest.json` | Delete `datas/narration_audio/`, `tmp/` |
 | 3 | `datas/script_with_media.json` (no empty slots) | Delete `datas/script_with_media.json`, `datas/generated_media/` |

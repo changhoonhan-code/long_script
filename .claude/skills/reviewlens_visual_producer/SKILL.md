@@ -1,6 +1,6 @@
 ---
 name: ReviewLens Visual Producer Skill
-description: Visual blueprint expansion (Writer sketch → full production blueprint), Remotion compatibility tagging, and B-roll alignment for the Review session.
+description: Visual blueprint expansion (Writer sketch → full production blueprint) and B-roll alignment for the Review session.
 ---
 
 # Visual Production Review (Phase 1 — Review Session)
@@ -14,14 +14,14 @@ description: Visual blueprint expansion (Writer sketch → full production bluep
 >
 > You are not merely "reviewing" the Writer's work — you are completing it.
 >
-> **Input**: Script from Tone Editor (tone + bgm_mood already set) + `datas/summary.json`
-> **Output**: Script with full production blueprints + `visual_complexity` on every block (passed to Final Assembler) + `critique_log` entries
+> **Input**: Script from Tone Editor (tone + bgm_mood already set) + `datas/summary_visual_producer.json` (filtered from `datas/summary.json` via `filter_summary.py --profile visual_producer`)
+> **Output**: Updated `datas/draft_script.json` (Script with full production blueprints + `visual_complexity` on every block, plus appended `critique_log` entries)
 >
 > **Your Field Ownership**: `visual_blueprint` (full rewrite/expansion from Writer's sketch), `visual_complexity` (new field you ADD to every block). Do NOT modify `narration`, `evidence_quotes`, `is_humorous`, or `bgm_mood`.
 
 ## summary.json 참조 필드
 
-> The Visual Producer uses summary.json for ONE purpose only: confirming whether buyer media exists for a block's evidence quotes, so the blueprint can specify whether to use a `BuyerPhoto` layer.
+> The Visual Producer uses `summary_visual_producer.json` for ONE purpose only: confirming whether buyer media exists for a block's evidence quotes, so the blueprint can specify whether to use a `BuyerPhoto` layer. The filtered file contains only `theme_name` and `has_media` flags.
 
 | Field Path | Type | Purpose |
 | --- | --- | --- |
@@ -153,14 +153,18 @@ The channel identity is **data analysis**, not crime drama. Visual blueprints mu
 
 ## OUTPUT
 
+Append every fix to the `critique_log` array at the root of `datas/draft_script.json` as a JSON object (schema defined in `phase1_review.md`). Use the following taxonomy to categorize your `fix_type` and `reason` fields:
+
 ```text
-[Blueprint Expand: <block_id> — expanded Writer's sketch into full production blueprint]
-[Blueprint Correct: <block_id> — sketch intent "<original>" was misaligned with narration → corrected and expanded]
-[Blueprint OK: <block_id> — sketch already production-level, verified against checklist]
-[Visual Fix: <block_id> — "<vague instruction>" → "<specific narrative intent>"]
-[Complexity Tag: <block_id> — tagged as <low|medium|high>]
-[Complexity Downgrade: <block_id> — "<high_description>" → "<medium_alternative>" — original preserved as fallback]
-[Alignment Fix: <block_id> — visual showed "<X>" but narration discusses "<Y>"]
-[Layer Check: <scene_id> — missing <Data|Text|Visual> layer — added "<description>"]
-[Tone Restraint: <block_id> — "<sensational metaphor>" → "<analytical alternative>"]
+- [Blueprint Expand]: expanded Writer's sketch into full production blueprint
+- [Blueprint Correct]: sketch intent "<original>" was misaligned with narration → corrected and expanded
+- [Blueprint OK]: sketch already production-level, verified against checklist
+- [Visual Fix]: "<vague instruction>" → "<specific narrative intent>"
+- [Complexity Tag]: tagged as <low|medium|high>
+- [Complexity Downgrade]: "<high_description>" → "<medium_alternative>" — original preserved as fallback
+- [Alignment Fix]: visual showed "<X>" but narration discusses "<Y>"
+- [Layer Check]: <scene_id> — missing <Data|Text|Visual> layer — added "<description>"
+- [Tone Restraint]: "<sensational metaphor>" → "<analytical alternative>"
 ```
+
+If zero errors found, do not append anything to the log.
